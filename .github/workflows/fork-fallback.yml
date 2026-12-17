@@ -29,11 +29,13 @@ jobs:
     outputs:
       tag: ${{ steps.up.outputs.tag }}
       changed: ${{ steps.rebase.outputs.changed }}
+      triggers_push: ${{ steps.rebase.outputs.triggers_push }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: fallback
           fetch-depth: 0
+          token: ${{ secrets.FORK_PUSH_TOKEN || secrets.GITHUB_TOKEN }}
       - name: Find upstream release
         id: up
         run: |
@@ -46,6 +48,8 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Rebase fallback onto upstream release
         id: rebase
+        env:
+          HAS_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN != '' }}
         run: |
           git config user.name "fork-bot"
           git config user.email "fork-bot@users.noreply.github.com"
@@ -55,6 +59,7 @@ jobs:
           fi
           git rebase --onto "${{ steps.up.outputs.tag }}" "$base" fallback
           echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "triggers_push=${HAS_PUSH_TOKEN}" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         if: steps.rebase.outputs.changed == 'true'
         with:
@@ -70,21 +75,28 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.issues.create({
-              owner: context.repo.owner, repo: context.repo.repo,
-              title: `fallback rebase onto ${{ steps.up.outputs.tag }} failed`,
-              body: `See ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            })
+            const { owner, repo } = context.repo;
+            const title = `fallback rebase onto ${{ steps.up.outputs.tag }} failed`;
+            const body = `See ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const { data: open } = await github.rest.issues.listForRepo({ owner, repo, state: 'open', per_page: 100 });
+            const existing = open.find(i => !i.pull_request && i.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body });
+            } else {
+              await github.rest.issues.create({ owner, repo, title, body });
+            }
 
   image:
-    # Runs after a scheduled/manual rebase (a GITHUB_TOKEN push does not
-    # trigger another workflow run) and on manual pushes to fallback.
+    # Runs on manual pushes and PAT pushes from rebase (which fire `push`),
+    # on fallback GITHUB_TOKEN pushes (which don't), and on manual dispatch
+    # rebuilds when nothing changed.
     needs: [rebase]
     if: >-
       always() &&
       (github.event_name == 'push' ||
        (needs.rebase.result == 'success' &&
-        (needs.rebase.outputs.changed == 'true' || github.event_name == 'workflow_dispatch')))
+        ((needs.rebase.outputs.changed == 'true' && needs.rebase.outputs.triggers_push != 'true') ||
+         (needs.rebase.outputs.changed != 'true' && github.event_name == 'workflow_dispatch'))))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,5 +137,8 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/newt:fallback
       - name: Tag
         run: |
-          git tag "${{ steps.v.outputs.version }}"
-          git push origin "${{ steps.v.outputs.version }}"
+          v="${{ steps.v.outputs.version }}"
+          if ! git rev-parse -q --verify "refs/tags/${v}" >/dev/null; then
+            git tag "$v"
+            git push origin "$v"
+          fi
